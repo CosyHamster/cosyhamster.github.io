@@ -1570,7 +1570,7 @@ registerClickEvent(document.getElementById("exportTrim"), (event) => {
 	const buffered = !USE_MEMORY_BUFFER.checked;
 	const useAudio = EXPORT_AUDIO_CHECKBOX.checked;
 	const loopBeginMediaTime = (frameSeek.abEnabled) ? frameSeek.ab.loopBeginMediaTime : 0;
-	const loopEndMediaTime = (frameSeek.abEnabled) ? frameSeek.ab.loopEndMediaTime : frameSeek.getMediaTimeAtFrame(frameSeek.getFrameCount()-1);
+	const loopEndMediaTime = (frameSeek.abEnabled) ? frameSeek.ab.loopEndMediaTime : Infinity;//frameSeek.getMediaTimeAtFrame(frameSeek.getFrameCount()-1);
 	const separationIndex = file.name.lastIndexOf('.');
 	const suggestedName = separationIndex !== -1 ? file.name.substring(0, separationIndex)+" TRIM"+file.name.substring(separationIndex) : file.name;
 
@@ -1612,30 +1612,28 @@ registerClickEvent(document.getElementById("exportTrim"), (event) => {
 				const end = loopEndMediaTime;
 
 				const videoMux = (async () => {
+					let sequenceNumber = 0;
 					const decoderConfig = await videoTrack.getDecoderConfig();
-					for await (const encodedPacket of videoSink.packets(beginVideoPacket, undefined, {metadataOnly: false})) {
-						//TODO: investigate video duration glitches if the last frame is on a keyframe.
-						let sequenceNumber = 0;
-						if(encodedPacket.timestamp > end)
-							break;
+					const endPacket = await videoSink.getPacket(loopEndMediaTime, {metadataOnly:false});
+					for await (const encodedPacket of videoSink.packets(beginVideoPacket, endPacket, {metadataOnly: false})) { //TODO: investigate video duration glitches if the last frame is on a keyframe.
 						await videoPacketSource.add(encodedPacket.clone({timestamp: encodedPacket.timestamp-begin, sequenceNumber: sequenceNumber++}), {decoderConfig: decoderConfig});
 					}
+					await videoPacketSource.add(endPacket.clone({timestamp: endPacket.timestamp-begin, sequenceNumber: sequenceNumber++}), {decoderConfig: decoderConfig});
 					videoPacketSource.close();
 				})();
+
 				let audioMux = null;
 				if(audioCodec){
 					audioMux = (async () => {
 						const decoderConfig = await audioTrack.getDecoderConfig();
 						const sink = new Mediabunny.EncodedPacketSink(audioTrack);
-
 						const beginPacket = (await sink.getKeyPacket(begin, {verifyKeyPackets: true, metadataOnly: false})) ?? (await sink.getFirstKeyPacket({verifyKeyPackets: true, metadataOnly: false}));
-						for await (const encodedPacket of sink.packets(beginPacket, undefined, { metadataOnly: false })) {
-							let sequenceNumber = 0;
-							if(encodedPacket.timestamp > end){
-								break;
-							}
+						const endPacket = await sink.getPacket(loopEndMediaTime, {metadataOnly: false});
+						let sequenceNumber = 0;
+						for await (const encodedPacket of sink.packets(beginPacket, endPacket, { metadataOnly: false })) {
 							await audioPacketSource.add(encodedPacket.clone({timestamp: encodedPacket.timestamp-begin, sequenceNumber: sequenceNumber++}), {decoderConfig: decoderConfig});
 						}
+						await audioPacketSource.add(endPacket.clone({timestamp: endPacket.timestamp-begin, sequenceNumber: sequenceNumber++}), {decoderConfig: decoderConfig});
 						audioPacketSource.close();
 					})();
 				}
@@ -1643,7 +1641,7 @@ registerClickEvent(document.getElementById("exportTrim"), (event) => {
 				return Promise.all([videoMux, audioMux]).then(async () => {
 					await output.finalize();
 					if(!buffered){
-						const blob = new Blob([output.target.buffer], { type: "video/mp4" });
+						const blob = new Blob([output.target.buffer], { type: output.format.mimeType });
 						const url = URL.createObjectURL(blob);
 						const a = document.createElement("a");
 						a.href = url;
@@ -1660,6 +1658,128 @@ registerClickEvent(document.getElementById("exportTrim"), (event) => {
 		currentTarget.style.pointerEvents = "";
 	});
 })();
+
+let additionalFilesForConcat = [];
+async function addFileForConcat(){
+	additionalFilesForConcat.push(await (await showOpenFilePicker({multiple:false}))[0].getFile())
+}
+function concatWithVideo(event){
+	// const currentTarget = event.currentTarget;
+	// currentTarget.style.pointerEvents = "none";
+
+	const file = videoFile;
+	const useAudio = EXPORT_AUDIO_CHECKBOX.checked;
+	const buffered = !USE_MEMORY_BUFFER.checked;
+	const separationIndex = file.name.lastIndexOf('.');
+	const suggestedName = separationIndex !== -1 ? file.name.substring(0, separationIndex)+" TRIM"+file.name.substring(separationIndex) : file.name;
+
+	importMediabunny().then(async (Mediabunny) => {
+		// /** @type File[] */
+		// let additionalFiles = [await (await showOpenFilePicker({multiple:false}))[0].getFile()];
+		const input = new Mediabunny.Input({source: new Mediabunny.BlobSource(file), formats: Mediabunny.ALL_FORMATS});
+		let additionalInputs = additionalFilesForConcat.map(addFile => new Mediabunny.Input({source: new Mediabunny.BlobSource(addFile), formats: Mediabunny.ALL_FORMATS}))
+		try {
+			let [[videoTrack, videoCodec], [audioTrack, audioCodec], metadata] = await Promise.all([input.getPrimaryVideoTrack().then(async(track) => [track, await track.getCodec()]), useAudio ? input.getPrimaryAudioTrack().then(async(track) => track ? [track, await track.getCodec()] : [null, null]) : [null, null], input.getMetadataTags()]);
+
+			let streamTarget;
+			if(buffered){
+				/** @type FileSystemFileHandle */
+				const fileHandle = await showSaveFilePicker({id: 75347884, startIn: "videos", suggestedName: suggestedName});
+				const writable = await fileHandle.createWritable();
+				streamTarget = new Mediabunny.StreamTarget(writable);
+			} else {
+				streamTarget = new Mediabunny.BufferTarget();
+			}
+
+			const output = new Mediabunny.Output({
+				target: streamTarget,
+				format: new Mediabunny.Mp4OutputFormat()
+			});
+
+			const videoPacketSource = new Mediabunny.EncodedVideoPacketSource(videoCodec);
+			output.addVideoTrack(videoPacketSource);
+
+			/** @type EncodedAudioPacketSource */
+			let audioPacketSource = null;
+			if(audioCodec){
+				audioPacketSource = new Mediabunny.EncodedAudioPacketSource(audioCodec);
+				output.addAudioTrack(audioPacketSource);
+			}
+
+			output.setMetadataTags(metadata);
+			await output.start();
+
+			const videoMux = (async () => {
+				const audioDecoderConfig = audioTrack ? await audioTrack.getDecoderConfig() : null;
+				let audioSequenceNumber = 0;
+				const addAudioPackets = async(input, begin) => {
+					if(!audioCodec)
+						return;
+					const audioTrack = await input.getPrimaryAudioTrack();
+					const sink = new Mediabunny.EncodedPacketSink(audioTrack);
+					// const beginPacket = await sink.getFirstKeyPacket({verifyKeyPackets: true, metadataOnly: false});//(await sink.getKeyPacket(begin, {verifyKeyPackets: true, metadataOnly: false})) ?? (await sink.getFirstKeyPacket({verifyKeyPackets: true, metadataOnly: false}));
+					const endPacket = await sink.getPacket(Infinity, {metadataOnly: false});
+					for await (const encodedPacket of sink.packets(undefined, endPacket, { metadataOnly: false })) {
+						try{await audioPacketSource.add(encodedPacket.clone({timestamp: encodedPacket.timestamp+begin, sequenceNumber: audioSequenceNumber++}), {decoderConfig: audioDecoderConfig});}
+						catch{}
+					}
+					try{await audioPacketSource.add(endPacket.clone({timestamp: endPacket.timestamp+begin, sequenceNumber: audioSequenceNumber++}), {decoderConfig: audioDecoderConfig});}
+					catch{}
+				}
+
+				let sequenceNumber = 0;
+				let begin = 0;
+				let videoSink = new Mediabunny.EncodedPacketSink(videoTrack);
+				let endPacket = await videoSink.getPacket(Infinity, {metadataOnly:false});
+				let audioMux = addAudioPackets(input, begin);
+				const decoderConfig = await videoTrack.getDecoderConfig();
+				for await (const encodedPacket of videoSink.packets(undefined, undefined, {metadataOnly: false})) { //TODO: investigate video duration glitches if the last frame is on a keyframe.
+					await videoPacketSource.add(encodedPacket.clone({timestamp: encodedPacket.timestamp+begin, sequenceNumber: sequenceNumber++}), {decoderConfig: decoderConfig});
+				}
+
+				begin = begin+endPacket.timestamp+endPacket.duration;
+				await audioMux;
+
+				for(const input2 of additionalInputs){
+					let videoTrack2 = await input2.getPrimaryVideoTrack();
+					let videoSink2 = new Mediabunny.EncodedPacketSink(videoTrack2);
+					let endPacket = await videoSink2.getPacket(Infinity, {metadataOnly:false});
+					let audioMux = addAudioPackets(input2, begin);
+					const decoderConfig = await videoTrack2.getDecoderConfig();
+					for await (const encodedPacket of videoSink2.packets(undefined, undefined, {metadataOnly: false})) { //TODO: investigate video duration glitches if the last frame is on a keyframe.
+						await videoPacketSource.add(encodedPacket.clone({timestamp: encodedPacket.timestamp+begin, sequenceNumber: sequenceNumber++}), {decoderConfig: decoderConfig});
+					}
+
+					begin = begin+endPacket.timestamp+endPacket.duration;
+					await audioMux;
+				}
+
+				videoPacketSource.close();
+				audioPacketSource?.close?.();
+			})();
+
+			await (Promise.all([videoMux]).then(async () => {
+				await output.finalize();
+				if(!buffered){
+					const blob = new Blob([output.target.buffer], { type: output.format.mimeType });
+					const url = URL.createObjectURL(blob);
+					const a = document.createElement("a");
+					a.href = url;
+					a.download = suggestedName;
+					a.click();
+					URL.revokeObjectURL(url);
+				}
+			}));
+		} catch(e) {
+			console.error(e);
+		} finally {
+			input.dispose();
+			additionalInputs.forEach(input2 => input2.dispose());
+		}
+	}).finally(() => {
+		// currentTarget.style.pointerEvents = "";
+	});
+};
 
 function showTimeDisplayPointerEvent(mediaTime, frameNumber, mouse, rect) {
 	// HOVERED_TIME_DISPLAY.children[0].textContent = String(secondsToTimestamp(mediaTime));

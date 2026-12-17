@@ -1,7 +1,7 @@
 "use strict";
 const CACHE_NAME = 'CosyHamsterMusicPlayerOfflineCache';
 var cacheStorage;
-self.addEventListener("install", event => {
+self.addEventListener("install", (event) => {
     console.log("[Service Worker] Install");
     const contentToCache = [
         "/",
@@ -53,25 +53,31 @@ self.addEventListener("fetch", (e) => {
     e.respondWith(new Promise(async (resolve, reject) => {
         if (!cacheStorage)
             cacheStorage = await caches.open(CACHE_NAME);
-        let requestResolved = false;
+        let isFetching = true;
         const timeoutID = setTimeout(() => {
-            if (!requestResolved) {
-                resolveRequest();
+            if (isFetching) {
+                stopFetching();
                 resolveUsingCache();
             }
         }, 10_000);
-        useFetchRequestAndCache(e.request).then(response => {
-            if (!requestResolved) {
-                resolveRequest();
-                resolve(response);
-            }
-        }, error => {
-            console.log(`Resolving request ${e.request} with cache due to ${error}`);
-            if (!requestResolved) {
-                resolveRequest();
-                resolveUsingCache();
-            }
-        });
+        if (navigator.onLine) {
+            useFetchRequestAndCache(e.request).then(response => {
+                if (isFetching) {
+                    stopFetching();
+                    resolve(response);
+                }
+            }, error => {
+                console.log(`Resolving request ${e.request} with cache due to ${error}`);
+                if (isFetching) {
+                    stopFetching();
+                    resolveUsingCache();
+                }
+            });
+        }
+        else {
+            stopFetching();
+            resolveUsingCache();
+        }
         function resolveUsingCache() {
             useCache(e.request).then(response => {
                 resolve(response);
@@ -81,8 +87,8 @@ self.addEventListener("fetch", (e) => {
                 reject(error);
             });
         }
-        function resolveRequest() {
-            requestResolved = true;
+        function stopFetching() {
+            isFetching = false;
             clearTimeout(timeoutID);
         }
     }));

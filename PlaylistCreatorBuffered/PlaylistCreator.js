@@ -92,21 +92,93 @@ class AudioDeque {
         }
     }
 }
-var ctx = new AudioContext();
-var gainNode = ctx.createGain();
-gainNode.connect(ctx.destination);
-var resamplerNode;
-// ctx.audioWorklet.addModule('../WebLooper/WebLooper.js').then(() => {
-//     resamplerNode = new AudioWorkletNode(ctx, 'resampler');
-//     resamplerNode.connect(gainNode);
-//     gainNode.connect(ctx.destination);
-// });
+var enableEQ = false;
+var enableCompressor = false;
+var ctx;
+var gainNode;
+//EQ system derived from http://middleearmedia.com/
+var highEQ;
+var midEQ;
+var lowEQ;
+var compressorEQ;
+function createHighEQ() {
+    var high1 = ctx.createBiquadFilter();
+    high1.type = "highshelf";
+    high1.frequency.value = 6000;
+    high1.gain.value = highEQ?.gain?.value ?? 0; //$('#high-1').val();
+    return high1;
+}
+function createMidEQ() {
+    var mid1 = ctx.createBiquadFilter();
+    mid1.type = "peaking";
+    mid1.frequency.value = 1000;
+    mid1.Q.value = 1;
+    mid1.gain.value = midEQ?.gain?.value ?? 0; //$('#mid-1').val();
+    return mid1;
+}
+function createLowEQ() {
+    var low1 = ctx.createBiquadFilter();
+    low1.type = "lowshelf";
+    low1.frequency.value = 440;
+    low1.gain.value = lowEQ?.gain?.value ?? 0; //$('#low-1').val();
+    return low1;
+}
+function createNewAudioContext(options = {}) {
+    ctx = new AudioContext(options);
+    gainNode = ctx.createGain();
+    //EQ system derived from http://middleearmedia.com/
+    highEQ = createHighEQ();
+    midEQ = createMidEQ();
+    lowEQ = createLowEQ();
+    highEQ.connect(midEQ);
+    midEQ.connect(lowEQ);
+    compressorEQ = ctx.createDynamicsCompressor(); //post EQ
+    updateAudioNodeConfiguration();
+}
+function ___updateAudioNodeConfiguration(_enableEQ, _enableCompressor) {
+    enableEQ = _enableEQ;
+    enableCompressor = _enableCompressor;
+    updateAudioNodeConfiguration();
+}
+function updateAudioNodeConfiguration() {
+    let output = gainNode;
+    if (enableEQ) {
+        output.disconnect(0);
+        output.connect(highEQ);
+        output = lowEQ;
+    }
+    if (enableCompressor) {
+        output.disconnect(0);
+        output.connect(compressorEQ);
+        output = compressorEQ;
+    }
+    output.disconnect(0);
+    output.connect(ctx.destination);
+}
+function ___setHighEQValue(v) {
+    highEQ.gain.value = v;
+}
+function ___setMidEQValue(v) {
+    midEQ.gain.value = v;
+}
+function ___setLowEQValue(v) {
+    lowEQ.gain.value = v;
+}
+function ___replaceAudioContext(options) {
+    const wasPlaying = isPlaying;
+    SoundManager.pause();
+    ctx.close();
+    createNewAudioContext(options);
+    if (wasPlaying) {
+        SoundManager.startPlaying();
+    }
+}
 var currentNode = null;
 var scheduledNodes = new AudioDeque();
 var playRate = 1;
 var isBuffering = true;
 var isPlaying = false;
-class AudioNode {
+class ScheduledAudioNode {
     node;
     timestamp;
     duration;
@@ -145,23 +217,6 @@ function calculateDetuneFromPlayRate(rate) {
 }
 function round6(num) {
     return Math.round(num * 1000000) / 1000000;
-}
-function replaceAudioContext(sampleRate) {
-    const wasPlaying = isPlaying;
-    SoundManager.pause();
-    ctx.close();
-    ctx = new AudioContext({ sampleRate: sampleRate });
-    gainNode = ctx.createGain();
-    gainNode.connect(ctx.destination);
-    if (wasPlaying)
-        SoundManager.startPlaying();
-    // ctx.audioWorklet.addModule('../WebLooper/WebLooper.js').then(() => {
-    //     resamplerNode = new AudioWorkletNode(ctx, 'resampler');
-    //     resamplerNode.connect(gainNode);
-    //     gainNode.connect(ctx.destination);
-    //     if(wasPlaying)
-    //         SoundManager.startPlaying();
-    // });
 }
 let cachedMediabunnyInternals = [null, null, null, null];
 async function* resampledBufferIterator(bufferIterator, nChannels, inputSampleRate, currentID) {
@@ -340,7 +395,7 @@ class SoundManager {
                         }
                         let startTimestamp = SoundManager.ctxStartTime + (timestamp - playbackTimeAtStart) / playRate;
                         startTimestamp = Math.round(ctx.sampleRate * startTimestamp) / ctx.sampleRate; // Round timestamp to the context's sample boundaries to prevent subsample audio glitches
-                        let audioNode = new AudioNode(node, timestamp, duration, startTimestamp);
+                        let audioNode = new ScheduledAudioNode(node, timestamp, duration, startTimestamp);
                         SoundManager.addNode(audioNode);
                         if (result.done) {
                             let nextSong = REPEAT_BUTTON.checked ? currentSong : sounds[(currentSong.currentIndex + (sounds.length + 1)) % sounds.length];
@@ -862,6 +917,7 @@ var currentSongIndex = null;
         navigator.serviceWorker.register("../ServiceWorker.js");
     }
     registerDialogInertEvents();
+    createNewAudioContext();
     KEY_DOWN_EVENT.register(keyEvent => {
         if (keyEvent.key != "Tab" && keyEvent.key != "Shift" && keyEvent.key != "Ctrl" && keyEvent.key != "Alt" && keyEvent.key != "Enter")
             closeContextMenu();

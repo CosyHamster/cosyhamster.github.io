@@ -62,7 +62,7 @@ class AudioDeque{
         this.front = this.back = undefined;
         this.size = 0;
     }
-    shift(): AudioNode|null {
+    shift(): ScheduledAudioNode|null {
         if(this.front){
             const value = this.front.value;
             this.front = this.front.next;
@@ -71,12 +71,12 @@ class AudioDeque{
         }
         return null;
     }
-    push(value: AudioNode) {
+    push(value: ScheduledAudioNode) {
         if(!this.front) this.front = this.back = { value };
         else this.back = this.back.next = { value };
         ++this.size;
     }
-    *[Symbol.iterator](): Generator<AudioNode, void, AudioNode> {
+    *[Symbol.iterator](): Generator<ScheduledAudioNode, void, ScheduledAudioNode> {
         let ele = this.front;
         while(ele){
             yield ele.value;
@@ -85,24 +85,98 @@ class AudioDeque{
     }
 }
 
+var enableEQ = false;
+var enableCompressor = false;
+var ctx: AudioContext;
+var gainNode: GainNode;
+//EQ system derived from http://middleearmedia.com/
+var highEQ: BiquadFilterNode;
+var midEQ: BiquadFilterNode;
+var lowEQ: BiquadFilterNode;
+var compressorEQ: DynamicsCompressorNode;
 
-var ctx = new AudioContext();
-var gainNode = ctx.createGain();
-gainNode.connect(ctx.destination);
-var resamplerNode;
-// ctx.audioWorklet.addModule('../WebLooper/WebLooper.js').then(() => {
-//     resamplerNode = new AudioWorkletNode(ctx, 'resampler');
-//     resamplerNode.connect(gainNode);
-//     gainNode.connect(ctx.destination);
-// });
+function createHighEQ(){
+    var high1 = ctx.createBiquadFilter();
+    high1.type = "highshelf";
+    high1.frequency.value = 6000;
+    high1.gain.value = highEQ?.gain?.value ?? 0;//$('#high-1').val();
+    return high1;
+}
+function createMidEQ(){
+    var mid1 = ctx.createBiquadFilter();
+    mid1.type = "peaking";
+    mid1.frequency.value = 1000;
+    mid1.Q.value = 1;
+    mid1.gain.value = midEQ?.gain?.value ?? 0;//$('#mid-1').val();
+    return mid1;
+}
+function createLowEQ(){
+    var low1 = ctx.createBiquadFilter();
+    low1.type = "lowshelf";
+    low1.frequency.value = 440;
+    low1.gain.value = lowEQ?.gain?.value ?? 0;//$('#low-1').val();
+    return low1;
+}
+function createNewAudioContext(options: AudioContextOptions = {}){
+    ctx = new AudioContext(options);
+    gainNode = ctx.createGain();
+    //EQ system derived from http://middleearmedia.com/
+    highEQ = createHighEQ();
+    midEQ = createMidEQ();
+    lowEQ = createLowEQ();
+    compressorEQ = ctx.createDynamicsCompressor(); //post EQ
+    updateAudioNodeConfiguration();
+}
 
-var currentNode: AudioNode = null;
+function ___updateAudioNodeConfiguration(_enableEQ: boolean, _enableCompressor: boolean) {
+    enableEQ = _enableEQ;
+    enableCompressor = _enableCompressor;
+    updateAudioNodeConfiguration();
+}
+
+function updateAudioNodeConfiguration() {
+    let output: AudioNode = gainNode;
+    if(enableEQ){
+        output.disconnect(0);
+        output.connect(highEQ);
+        output = highEQ;
+    }
+    if(enableCompressor){
+        output.disconnect(0);
+        output.connect(compressorEQ);
+        output = compressorEQ;
+    }
+
+    output.disconnect(0);
+    output.connect(ctx.destination);
+}
+function ___setHighEQValue(v: number){ //number from -15 to 15
+    highEQ.gain.value = v;
+}
+function ___setMidEQValue(v: number){ //number from -15 to 15
+    midEQ.gain.value = v;
+}
+function ___setLowEQValue(v: number){ //number from -15 to 15
+    lowEQ.gain.value = v;
+}
+
+function ___replaceAudioContext(options: AudioContextOptions) {
+    const wasPlaying = isPlaying;
+    SoundManager.pause();
+    ctx.close();
+    createNewAudioContext(options);
+    if(wasPlaying){
+        SoundManager.startPlaying();
+    }
+}
+
+var currentNode: ScheduledAudioNode = null;
 var scheduledNodes: AudioDeque = new AudioDeque();
 var playRate = 1;
 var isBuffering = true;
 var isPlaying = false;
 
-class AudioNode {
+class ScheduledAudioNode {
     node: AudioBufferSourceNode;
     timestamp: number;
     duration: number;
@@ -150,24 +224,6 @@ function calculateDetuneFromPlayRate(rate: number) {
 
 function round6(num: number) {
     return Math.round(num*1000000)/1000000;
-}
-
-function replaceAudioContext(sampleRate: number) {
-    const wasPlaying = isPlaying;
-    SoundManager.pause();
-    ctx.close();
-    ctx = new AudioContext({sampleRate: sampleRate});
-    gainNode = ctx.createGain();
-    gainNode.connect(ctx.destination);
-    if(wasPlaying)
-        SoundManager.startPlaying();
-    // ctx.audioWorklet.addModule('../WebLooper/WebLooper.js').then(() => {
-    //     resamplerNode = new AudioWorkletNode(ctx, 'resampler');
-    //     resamplerNode.connect(gainNode);
-    //     gainNode.connect(ctx.destination);
-    //     if(wasPlaying)
-    //         SoundManager.startPlaying();
-    // });
 }
 
 
@@ -370,7 +426,7 @@ class SoundManager { //adapted from https://github.com/Vanilagy/mediabunny/blob/
                         let startTimestamp = SoundManager.ctxStartTime + (timestamp - playbackTimeAtStart) / playRate;
                         startTimestamp = Math.round(ctx.sampleRate*startTimestamp)/ctx.sampleRate; // Round timestamp to the context's sample boundaries to prevent subsample audio glitches
 
-                        let audioNode = new AudioNode(node, timestamp, duration, startTimestamp);
+                        let audioNode = new ScheduledAudioNode(node, timestamp, duration, startTimestamp);
                         SoundManager.addNode(audioNode);
                         if(result.done){
                             let nextSong = REPEAT_BUTTON.checked ? currentSong : sounds[(currentSong.currentIndex+(sounds.length+1))%sounds.length];
@@ -434,7 +490,7 @@ class SoundManager { //adapted from https://github.com/Vanilagy/mediabunny/blob/
             }
         });
     }
-    static addNode(node: AudioNode){
+    static addNode(node: ScheduledAudioNode){
         setIsBuffering(false);
         if(!currentNode){
             currentNode = node;
@@ -1004,6 +1060,7 @@ var currentSongIndex: number | null = null;
     }
 
     registerDialogInertEvents();
+    createNewAudioContext();
     KEY_DOWN_EVENT.register(keyEvent => {
         if(keyEvent.key != "Tab" && keyEvent.key != "Shift" && keyEvent.key != "Ctrl" && keyEvent.key != "Alt" && keyEvent.key != "Enter")
             closeContextMenu();
